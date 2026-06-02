@@ -89,14 +89,6 @@ export default function App() {
         ...prev,
         aiMessage,
       ]);
-
-      // 🔊 Speak AI response
-      const speech =
-        new SpeechSynthesisUtterance(
-          res.data.answer
-        );
-
-      speechSynthesis.speak(speech);
     } catch (error) {
       console.log(error);
 
@@ -183,15 +175,16 @@ export default function App() {
             },
           ]);
 
-          // 🔊 Speak answer
-          const speech =
-            new SpeechSynthesisUtterance(
-              res.data.answer
-            );
-
-          speechSynthesis.speak(
-            speech
-          );
+          // Play generated audio from backend
+          if (res.data.audioUrl) {
+            const audio = new Audio(res.data.audioUrl);
+            audio.play().catch((err) => {
+              console.warn(
+                "Audio playback failed:",
+                err
+              );
+            });
+          }
         } catch (error) {
           console.log(error);
 

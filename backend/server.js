@@ -5,6 +5,7 @@ const cors = require("cors");
 const fs = require("fs");
 const multer = require("multer");
 const Groq = require("groq-sdk");
+const gTTS = require("gtts");
 
 // PDF Parse
 const pdfParse = require("pdf-parse");
@@ -31,10 +32,14 @@ let MemoryVectorStore;
 
 try {
   MemoryVectorStore =
-    require("langchain/vectorstores/memory").MemoryVectorStore;
+    require(
+      "langchain/vectorstores/memory"
+    ).MemoryVectorStore;
 } catch {
   MemoryVectorStore =
-    require("@langchain/classic/vectorstores/memory").MemoryVectorStore;
+    require(
+      "@langchain/classic/vectorstores/memory"
+    ).MemoryVectorStore;
 }
 
 // ================================
@@ -46,6 +51,24 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
+// Serve generated audio files
+app.use(
+  "/audio",
+  express.static("audio")
+);
+
+// ================================
+// CREATE REQUIRED FOLDERS
+// ================================
+
+if (!fs.existsSync("uploads")) {
+  fs.mkdirSync("uploads");
+}
+
+if (!fs.existsSync("audio")) {
+  fs.mkdirSync("audio");
+}
+
 // ================================
 // GLOBAL VARIABLES
 // ================================
@@ -55,10 +78,12 @@ let llm;
 
 // Conversation memory
 let chatHistory = [];
+let isReady = false;
 
 // Groq Client
 const groq = new Groq({
-  apiKey: process.env.GROQ_API_KEY,
+  apiKey:
+    process.env.GROQ_API_KEY,
 });
 
 // ================================
@@ -105,30 +130,69 @@ async function readPDF(filePath) {
 }
 
 // ================================
+// GENERATE SPEECH
+// ================================
+
+async function generateSpeech(
+  text
+) {
+  return new Promise(
+    (resolve, reject) => {
+      const fileName =
+        `${Date.now()}.mp3`;
+
+      const filePath =
+        `audio/${fileName}`;
+
+      const tts =
+        new gTTS(text, "en");
+
+      tts.save(
+        filePath,
+        function (err) {
+          if (err)
+            return reject(err);
+
+          resolve(fileName);
+        }
+      );
+    }
+  );
+}
+
+// ================================
 // INITIALIZE RAG
 // ================================
 
 async function initializeRAG() {
   try {
-    console.log("📄 Loading PDF...");
+    console.log(
+      "📄 Loading PDF..."
+    );
 
     // Read PDF
     const text =
-      await readPDF("./sample.pdf");
+      await readPDF(
+        "./sample.pdf"
+      );
 
-    console.log("✂️ Splitting text...");
+    console.log(
+      "✂️ Splitting text..."
+    );
 
     // Split into chunks
     const splitter =
-      new RecursiveCharacterTextSplitter({
-        chunkSize: 1000,
-        chunkOverlap: 200,
-      });
+      new RecursiveCharacterTextSplitter(
+        {
+          chunkSize: 1000,
+          chunkOverlap: 200,
+        }
+      );
 
     const splitDocs =
-      await splitter.createDocuments([
-        text,
-      ]);
+      await splitter.createDocuments(
+        [text]
+      );
 
     console.log(
       "🧠 Creating embeddings..."
@@ -136,10 +200,12 @@ async function initializeRAG() {
 
     // Embeddings
     const embeddings =
-      new HuggingFaceTransformersEmbeddings({
-        modelName:
-          "Xenova/all-MiniLM-L6-v2",
-      });
+      new HuggingFaceTransformersEmbeddings(
+        {
+          modelName:
+            "Xenova/all-MiniLM-L6-v2",
+        }
+      );
 
     // Vector Store
     vectorStore =
@@ -164,6 +230,7 @@ async function initializeRAG() {
     });
 
     console.log("🤖 LLM Ready");
+    isReady = true;
   } catch (error) {
     console.log(
       "❌ RAG INIT ERROR:",
@@ -171,9 +238,6 @@ async function initializeRAG() {
     );
   }
 }
-
-// Initialize on startup
-initializeRAG();
 
 // ================================
 // HEALTH ROUTE
@@ -211,7 +275,7 @@ remember it and use it naturally.
 give VERY short responses.
 
 Examples:
-- "Hi!" 
+- "Hi!"
 - "Hello"
 - "Hey, how can I help?"
 - "Good morning!"
@@ -277,70 +341,102 @@ function saveToMemory(
 }
 
 // ================================
+// MAIN AI FUNCTION
+// ================================
+
+async function askAI(question) {
+  // Retrieve context
+  const retriever =
+    vectorStore.asRetriever(3);
+
+  const relevantDocs =
+    await retriever.invoke(
+      question
+    );
+
+  // Combine context
+  const context =
+    relevantDocs
+      .map(
+        (doc) => doc.pageContent
+      )
+      .join("\n\n");
+
+  // Prompt
+  const prompt =
+    buildPrompt(
+      question,
+      context
+    );
+
+  // AI Response
+  const response =
+    await llm.invoke(prompt);
+
+  // Save Memory
+  saveToMemory(
+    question,
+    response.content
+  );
+
+  return response.content;
+}
+
+// ================================
 // TEXT ASK ROUTE
 // ================================
 
-app.post("/ask", async (req, res) => {
-  try {
-    const { question } = req.body;
+app.post(
+  "/ask",
+  async (req, res) => {
+    try {
+      const { question } =
+        req.body;
 
-    // Validation
-    if (!question) {
-      return res.status(400).json({
-        success: false,
-        error:
-          "Question is required",
-      });
-    }
+      // Validation
+      if (!question) {
+        return res
+          .status(400)
+          .json({
+            success: false,
+            error:
+              "Question is required",
+          });
+      }
 
-    // Retrieve context
-    const retriever =
-      vectorStore.asRetriever(3);
+      if (!isReady) {
+        return res.status(503).json({
+          success: false,
+          error:
+            "AI backend is still initializing. Please try again shortly.",
+        });
+      }
 
-    const relevantDocs =
-      await retriever.invoke(question);
+      // Ask AI
+      const answer =
+        await askAI(question);
 
-    // Combine context
-    const context = relevantDocs
-      .map((doc) => doc.pageContent)
-      .join("\n\n");
-
-    // Prompt
-    const prompt =
-      buildPrompt(
+      // TEXT ONLY RESPONSE
+      res.json({
+        success: true,
+        type: "text",
         question,
-        context
+        answer,
+      });
+    } catch (error) {
+      console.log(
+        "❌ ASK ERROR:",
+        error
       );
 
-    // AI Response
-    const response =
-      await llm.invoke(prompt);
-
-    // Save Memory
-    saveToMemory(
-      question,
-      response.content
-    );
-
-    // Send Response
-    res.json({
-      success: true,
-      question,
-      answer: response.content,
-    });
-  } catch (error) {
-    console.log(
-      "❌ ASK ERROR:",
-      error
-    );
-
-    res.status(500).json({
-      success: false,
-      error:
-        "Something went wrong",
-    });
+      res.status(500).json({
+        success: false,
+        error:
+          "Something went wrong",
+      });
+    }
   }
-});
+);
 
 // ================================
 // VOICE ASK ROUTE
@@ -359,9 +455,10 @@ app.post(
       const transcription =
         await groq.audio.transcriptions.create(
           {
-            file: fs.createReadStream(
-              audioPath
-            ),
+            file:
+              fs.createReadStream(
+                audioPath
+              ),
 
             model:
               "whisper-large-v3",
@@ -376,48 +473,35 @@ app.post(
         question
       );
 
-      // Retrieve context
-      const retriever =
-        vectorStore.asRetriever(3);
+      if (!isReady) {
+        return res.status(503).json({
+          success: false,
+          error:
+            "AI backend is still initializing. Please try again shortly.",
+        });
+      }
 
-      const relevantDocs =
-        await retriever.invoke(
-          question
+      // Ask AI
+      const answer =
+        await askAI(question);
+
+      // Generate speech
+      const audioFile =
+        await generateSpeech(
+          answer
         );
 
-      // Combine context
-      const context = relevantDocs
-        .map(
-          (doc) => doc.pageContent
-        )
-        .join("\n\n");
-
-      // Prompt
-      const prompt =
-        buildPrompt(
-          question,
-          context
-        );
-
-      // AI Response
-      const response =
-        await llm.invoke(prompt);
-
-      // Save Memory
-      saveToMemory(
-        question,
-        response.content
-      );
-
-      // Delete audio file
+      // Delete uploaded voice
       fs.unlinkSync(audioPath);
 
-      // Send response
+      // Send text + audio
       res.json({
         success: true,
+        type: "voice",
         question,
-        answer:
-          response.content,
+        answer,
+
+        audioUrl: `http://localhost:5000/audio/${audioFile}`,
       });
     } catch (error) {
       console.log(
@@ -440,8 +524,12 @@ app.post(
 
 const PORT = 5000;
 
-app.listen(PORT, () => {
-  console.log(
-    `🚀 Server running on http://localhost:${PORT}`
-  );
-});
+(async () => {
+  await initializeRAG();
+
+  app.listen(PORT, () => {
+    console.log(
+      `🚀 Server running on http://localhost:${PORT}`
+    );
+  });
+})();
